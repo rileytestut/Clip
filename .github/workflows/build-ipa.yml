@@ -1,0 +1,260 @@
+# Builds Clip as an **unsigned** .ipa suitable for sideloading with SideStore
+# (or AltStore / Sideloadly / any other on-device signer) on iOS 26.6+.
+#
+# Why unsigned? SideStore re-signs every app it installs with the certificate it
+# generates from *your* Apple ID, and rewrites the bundle IDs / app groups /
+# entitlements in the process. Shipping a signed IPA from CI would only mean
+# SideStore has to strip that signature again, so we skip code signing entirely
+# and hand it a clean Payload/Clip.app.
+#
+# Clip is already SideStore-aware: Clip/Info.plist and ClipboardReader/Info.plist
+# declare `ALTAppGroups`, which is what AltStore/SideStore reads to recreate the
+# `group.com.rileytestut.Clip` app group under your own team ID.
+#
+# Note for free (non-paid) Apple IDs: this app ships two app extensions
+# (ClipboardReader + ClipBoard), so installing it consumes 3 of the 10 App IDs
+# Apple grants a free account per 7 days.
+
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode_version:
+        description: "Xcode version to build with (must be installed on the runner)"
+        required: false
+        default: "26.6"
+      configuration:
+        description: "Build configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options: [Release, Debug]
+      build_number:
+        description: "Override CFBundleVersion (leave empty to keep the project's value)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**/*.md", "UNLICENSE"]
+  # Lets you validate a change to this workflow from a PR before it reaches
+  # main. macOS runner minutes bill at 10x, so keep an eye on it.
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**/*.md", "UNLICENSE"]
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    # macos-26 ships Xcode 26.x / the iOS 26 SDK, which is what lets the build
+    # adopt iOS 26 behaviour rather than running in compatibility mode.
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write   # only used by the "Attach IPA to release" step on tags
+
+    env:
+      PROJECT: Clip.xcodeproj
+      SCHEME: Clip
+      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      XCODE_VERSION: ${{ inputs.xcode_version || '26.6' }}
+      ARCHIVE_PATH: build/Clip.xcarchive
+      DERIVED_DATA: build/DerivedData
+
+    steps:
+      - name: Checkout (with Roxas submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          want="${XCODE_VERSION}"
+          if [ -n "$want" ] && [ -d "/Applications/Xcode_${want}.app" ]; then
+            selected="/Applications/Xcode_${want}.app"
+          else
+            # Fall back to the newest Xcode on the image so image drift doesn't
+            # break the workflow outright.
+            selected="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+            echo "::warning::Xcode ${want} not found on this runner, falling back to ${selected}"
+          fi
+          sudo xcode-select -s "${selected}/Contents/Developer"
+
+          echo "--- toolchain ---"
+          xcodebuild -version
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: ${sdk_version}"
+
+          # A pre-26 SDK still produces a binary that *runs* on iOS 26.6, but it
+          # won't pick up iOS 26 UI behaviour, so flag it rather than fail.
+          case "${sdk_version}" in
+            2[6-9].*|[3-9][0-9].*) ;;
+            *) echo "::warning::Building against iOS SDK ${sdk_version} (< 26). The IPA will still install on iOS 26.6+, but is built in compatibility mode." ;;
+          esac
+
+      - name: Set build number
+        if: inputs.build_number != ''
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          # SideStore uses CFBundleVersion to tell one build from the next, so
+          # bump it when publishing repeated builds of the same version.
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" Clip/Info.plist 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${BUILD_NUMBER}" Clip/Info.plist
+          echo "CFBundleVersion set to ${BUILD_NUMBER}"
+
+      - name: Archive (code signing disabled)
+        run: |
+          set -euo pipefail
+          args=(
+            -project "${PROJECT}"
+            -scheme "${SCHEME}"
+            -configuration "${CONFIGURATION}"
+            -destination 'generic/platform=iOS'
+            -archivePath "${ARCHIVE_PATH}"
+            -derivedDataPath "${DERIVED_DATA}"
+            # Unsigned build: SideStore supplies the signature and entitlements.
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_ENTITLEMENTS=""
+            DEVELOPMENT_TEAM=""
+            PROVISIONING_PROFILE_SPECIFIER=""
+            # This project predates a few Xcode defaults; keep them off so a
+            # legacy setting can't turn a warning into a build failure.
+            ENABLE_USER_SCRIPT_SANDBOXING=NO
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=NO
+            GCC_TREAT_WARNINGS_AS_ERRORS=NO
+            COMPILER_INDEX_STORE_ENABLE=NO
+          )
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild archive "${args[@]}" | xcbeautify --renderer github-actions
+          else
+            xcodebuild archive "${args[@]}"
+          fi
+
+      - name: Package Payload into .ipa
+        id: package
+        run: |
+          set -euo pipefail
+
+          app="$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "${app}" ]; then
+            echo "::error::No .app found in ${ARCHIVE_PATH}/Products/Applications"
+            exit 1
+          fi
+          echo "Built app: ${app}"
+
+          plist="${app}/Info.plist"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${plist}")"
+          build_num="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${plist}")"
+          min_ios="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "${plist}")"
+
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "${app}" build/Payload/
+
+          # Belt and braces: an unsigned archive shouldn't contain any of these,
+          # but a stray signature or profile makes some sideloaders refuse the
+          # IPA outright, so strip them from the app and every nested
+          # framework / appex.
+          find build/Payload -name '_CodeSignature' -type d -prune -exec rm -rf {} +
+          find build/Payload -name 'embedded.mobileprovision' -delete
+          find build/Payload -name '.DS_Store' -delete
+          xattr -cr build/Payload
+
+          ipa="Clip_${version}-${build_num}_unsigned.ipa"
+          (cd build && zip -qry "${ipa}" Payload)
+
+          echo "ipa_path=build/${ipa}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=${ipa}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=Clip-${version}-${build_num}-unsigned-ipa" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${build_num}" >> "$GITHUB_OUTPUT"
+          echo "min_ios=${min_ios}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the IPA
+        run: |
+          set -euo pipefail
+          ipa="${{ steps.package.outputs.ipa_path }}"
+          app="$(find build/Payload -maxdepth 1 -name '*.app' -print -quit)"
+          binary="${app}/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${app}/Info.plist")"
+
+          archs="$(lipo -archs "${binary}")"
+          min_ios="${{ steps.package.outputs.min_ios }}"
+          echo "Architectures: ${archs}"
+          echo "Minimum iOS:   ${min_ios}"
+
+          # SideStore only installs on 64-bit devices; a slice-less or
+          # simulator build here would fail on device with no useful error.
+          case "${archs}" in
+            *arm64*) ;;
+            *) echo "::error::Built binary has no arm64 slice (got: ${archs}) — this is not a device build."; exit 1 ;;
+          esac
+
+          # The deployment target has to be <= the iOS version being targeted,
+          # otherwise iOS 26.6 refuses to launch the app after installing it.
+          major="${min_ios%%.*}"
+          if [ "${major}" -gt 26 ]; then
+            echo "::error::Minimum iOS ${min_ios} is newer than 26.6 — this build will not run on the target OS."
+            exit 1
+          fi
+
+          # SideStore expects exactly Payload/<Name>.app at the archive root.
+          if ! unzip -l "${ipa}" | grep -qE 'Payload/[^/]+\.app/'; then
+            echo "::error::${ipa} does not contain a Payload/*.app entry."
+            exit 1
+          fi
+          unzip -l "${ipa}" | head -20
+
+          {
+            echo "### 📦 Unsigned IPA ready for SideStore"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| File | \`${{ steps.package.outputs.ipa_name }}\` |"
+            echo "| Version | ${{ steps.package.outputs.version }} (${{ steps.package.outputs.build_number }}) |"
+            echo "| Minimum iOS | ${min_ios} |"
+            echo "| Architectures | ${archs} |"
+            echo "| Xcode | $(xcodebuild -version | head -1) |"
+            echo "| iOS SDK | $(xcrun --sdk iphoneos --show-sdk-version) |"
+            echo "| Size | $(du -h "${ipa}" | cut -f1) |"
+            echo "| SHA-256 | \`$(shasum -a 256 "${ipa}" | cut -d' ' -f1)\` |"
+            echo
+            echo "Download the artifact below and unzip it (GitHub wraps every artifact in a"
+            echo ".zip), then in SideStore tap **My Apps → + → the .ipa**. SideStore signs it"
+            echo "with your Apple ID on device — no signing happens in CI."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach IPA to release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_PATH: ${{ steps.package.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${IPA_PATH}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${IPA_PATH}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
